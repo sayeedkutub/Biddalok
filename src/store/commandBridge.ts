@@ -28,6 +28,99 @@ const NON_ADMIN_READABLE_SETTING_KEYS = new Set([
   'masterData',
 ]);
 
+// Settings that may contain credentials or security-sensitive provider details.
+// Compared case-insensitively after trimming so padded/aliased keys cannot bypass guards.
+// Only roles with `institution:edit_settings` may write/delete/read them via protected endpoints.
+const ADMIN_ONLY_SETTING_KEYS = new Set([
+  'smsgatewayconfig',
+]);
+
+const ONBOARDING_WRITABLE_SETTING_KEYS = new Set([
+  'institution',
+  'whiteLabel',
+  'onboardingState',
+  'systemFontSettings',
+  'uiPreferences',
+  'authorityLogos',
+  'academicClasses',
+  'academicGroups',
+  'academicSections',
+  'academicSessions',
+  'admissionYears',
+  'curriculums',
+  'curriculumMappings',
+  'masterSubjects',
+]);
+
+/**
+ * Canonicalizes logical domain aliases so `systemSettings` (Dexie table name) and
+ * `system_settings` (logical domain used by DatabaseProvider) are handled identically.
+ */
+function normalizeDomain(domain: string): string {
+  const trimmed = String(domain || '').trim();
+  if (trimmed === 'system_settings' || trimmed === 'systemSettings') return 'system_settings';
+  return trimmed;
+}
+
+function normalizeSettingKey(key: unknown): string {
+  return String(key ?? '').trim();
+}
+
+function isProtectedSettingKey(key: unknown): boolean {
+  return ADMIN_ONLY_SETTING_KEYS.has(normalizeSettingKey(key).toLowerCase());
+}
+
+function collectMutationSettingKeys(action: string, payload: any): string[] {
+  if (action === 'insert' || action === 'insertOrReplace' || action === 'saveSettings') {
+    const key = payload && typeof payload === 'object' ? payload.key : '';
+    return [normalizeSettingKey(key)];
+  }
+  if (action === 'bulkInsertOrReplace') {
+    const items = Array.isArray(payload) ? payload : (payload?.items || []);
+    if (!Array.isArray(items)) return [];
+    return items.map((item: any) => normalizeSettingKey(item?.key));
+  }
+  if (action === 'delete') {
+    const id = typeof payload === 'string' ? payload : payload?.id;
+    return [normalizeSettingKey(id)];
+  }
+  if (action === 'bulkDelete') {
+    const ids = Array.isArray(payload) ? payload : (payload?.ids || []);
+    if (!Array.isArray(ids)) return [];
+    return ids.map((id: any) => normalizeSettingKey(id));
+  }
+  return [];
+}
+
+function assertProtectedSettingsWriteAllowed(action: string, domain: string, payload: any): void {
+  if (isSecurityBypassEnabled()) return;
+  if (normalizeDomain(domain) !== 'system_settings') return;
+
+  const keys = collectMutationSettingKeys(action, payload);
+  const hasProtectedKey = keys.some((key) => isProtectedSettingKey(key));
+
+  if (hasProtectedKey) {
+    assertPermission(
+      'institution:edit_settings',
+      `Update protected system setting (${action})`
+    );
+    return;
+  }
+
+  // Default-deny unauthenticated settings writes except explicit onboarding-safe keys.
+  const auth = useAuthStore.getState();
+  const hasAuthenticatedSession = Boolean(auth.isAuthenticated && auth.activeRole);
+  if (!hasAuthenticatedSession) {
+    const unsafeKeys = keys.filter((key) => !key || !ONBOARDING_WRITABLE_SETTING_KEYS.has(key));
+    if (unsafeKeys.length > 0) {
+      assertPermission(
+        'institution:edit_settings',
+        `Update system setting (${action})`
+      );
+    }
+  }
+}
+
 const SENSITIVE_STAFF_FIELDS = [
   'bankAccount',
   'bankName',
@@ -329,9 +422,11 @@ async function writeBrowserSystemSetting(key: string, value: unknown): Promise<{
 }
 
 export const executeCommand = async <T = any>(action: string, domain: string, payload: any = {}): Promise<T> => {
+  const canonicalDomain = normalizeDomain(domain);
+
   if (isDesktopApp() && (window as any).desktopApi?.db?.invoke) {
     const token = localStorage.getItem('sessionToken') || '';
-    const result = await (window as any).desktopApi.db.invoke(action, domain, payload, token);
+    const result = await (window as any).desktopApi.db.invoke(action, canonicalDomain, payload, token);
     if (!result.success) throw new Error(result.error);
     return result.data !== undefined ? result.data : result;
   }
@@ -340,19 +435,21 @@ export const executeCommand = async <T = any>(action: string, domain: string, pa
   const isMutation =
     action === 'insert' ||
     action === 'insertOrReplace' ||
+    action === 'saveSettings' ||
     action === 'bulkInsertOrReplace' ||
     action === 'delete' ||
     action === 'bulkDelete';
 
   if (isMutation) {
-    if (domain === 'students') {
+    assertProtectedSettingsWriteAllowed(action, canonicalDomain, payload);
+    if (canonicalDomain === 'students') {
       await assertStudentWritePermission(action, payload);
-    } else if (domain === 'examResults') {
+    } else if (canonicalDomain === 'examResults') {
       await assertExamResultMutationAllowed(action, payload);
     } else {
-      const requiredPerm = getBrowserMutationPermission(action, domain);
+      const requiredPerm = getBrowserMutationPermission(action, canonicalDomain);
       if (requiredPerm) {
-        assertPermission(requiredPerm, `Browser DB ${action} on ${domain}`);
+        assertPermission(requiredPerm, `Browser DB ${action} on ${canonicalDomain}`);
       }
     }
   }
@@ -367,62 +464,117 @@ export const executeCommand = async <T = any>(action: string, domain: string, pa
     return { data: paginated, total } as unknown as T;
   }
 
+  if (action === 'getProtectedSetting') {
+    const key = normalizeSettingKey(payload?.key);
+    if (!isProtectedSettingKey(key)) {
+      throw new Error('Unsupported protected setting key.');
+    }
+    assertPermission('institution:edit_settings', 'Read protected system setting');
+    const rows = await readAllBrowserSystemSettings();
+    const row = rows.find((r) => normalizeSettingKey(r.key) === key);
+    return (row ? { key: row.key, value: row.value } : null) as unknown as T;
+  }
+
+  if (action === 'getSmsGatewayStatus') {
+    // Non-secret live-configuration marker for queue workers: authenticated users only,
+    // never returns API keys or endpoint credentials.
+    assertBrowserReadAllowed('sms_gateway_status');
+    const rows = await readAllBrowserSystemSettings();
+    const row = rows.find((r) => isProtectedSettingKey(r.key));
+    if (!row) {
+      return { exists: false, enabled: false } as unknown as T;
+    }
+    let enabled = false;
+    try {
+      const parsed = JSON.parse(row.value);
+      enabled = Boolean(parsed && typeof parsed === 'object' && parsed.enabled === true);
+    } catch {
+      enabled = false;
+    }
+    return { exists: true, enabled } as unknown as T;
+  }
+
   if (action === 'getAll') {
-    const readCtx = assertBrowserReadAllowed(domain);
-    if (domain === 'system_settings') {
-      const allSettings = await readAllBrowserSystemSettings();
+    if (canonicalDomain === 'messageQueue') {
+      assertPermission('communication:send_sms', 'Read message queue');
+    }
+    const readCtx = assertBrowserReadAllowed(canonicalDomain);
+    if (canonicalDomain === 'system_settings') {
+      const allSettings = (await readAllBrowserSystemSettings()).filter(
+        (row) => !isProtectedSettingKey(row.key)
+      );
       if (!readCtx.isAuthenticated) {
-        return allSettings.filter((row) => PUBLIC_BRANDING_SETTING_KEYS.has(row.key)) as unknown as T;
+        return allSettings.filter((row) =>
+          PUBLIC_BRANDING_SETTING_KEYS.has(normalizeSettingKey(row.key))
+        ) as unknown as T;
       }
       if (readCtx.role !== 'super_admin' && readCtx.role !== 'admin') {
-        return allSettings.filter((row) => NON_ADMIN_READABLE_SETTING_KEYS.has(row.key)) as unknown as T;
+        return allSettings.filter((row) =>
+          NON_ADMIN_READABLE_SETTING_KEYS.has(normalizeSettingKey(row.key))
+        ) as unknown as T;
       }
       return allSettings as unknown as T;
     }
 
-    const rows = await (dexieDb as any)[domain].toArray();
-    if (domain === 'staff' && readCtx.role && !hasRolePermission(readCtx.role as any, 'view:hr')) {
+    const rows = await (dexieDb as any)[canonicalDomain].toArray();
+    if (canonicalDomain === 'staff' && readCtx.role && !hasRolePermission(readCtx.role as any, 'view:hr')) {
       return rows.map((r: any) => redactStaffRecord(r)) as unknown as T;
     }
     return rows as T;
   }
 
-  if (action === 'insert' || action === 'insertOrReplace') {
-    if (domain === 'system_settings') {
-      return (await writeBrowserSystemSetting(payload?.key, payload?.value)) as unknown as T;
+  if (action === 'insert' || action === 'insertOrReplace' || action === 'saveSettings') {
+    if (canonicalDomain === 'system_settings') {
+      const key = normalizeSettingKey(payload?.key);
+      return (await writeBrowserSystemSetting(key, payload?.value)) as unknown as T;
     }
-    await (dexieDb as any)[domain].put(payload);
+    await (dexieDb as any)[canonicalDomain].put(payload);
     return { success: true } as unknown as T;
   }
 
   if (action === 'bulkInsertOrReplace') {
     const items = Array.isArray(payload) ? payload : (payload.items || []);
-    if (domain === 'system_settings') {
+    if (canonicalDomain === 'system_settings') {
       for (const item of items) {
         if (item && item.key) {
-          await writeBrowserSystemSetting(item.key, item.value);
+          await writeBrowserSystemSetting(normalizeSettingKey(item.key), item.value);
         }
       }
       return { success: true, count: items.length } as unknown as T;
     }
     if (items.length > 0) {
-      await (dexieDb as any)[domain].bulkPut(items);
+      await (dexieDb as any)[canonicalDomain].bulkPut(items);
     }
     return { success: true, count: items.length } as unknown as T;
   }
 
   if (action === 'delete') {
+    if (canonicalDomain === 'system_settings') {
+      const key = normalizeSettingKey(typeof payload === 'string' ? payload : payload?.id);
+      if (key) {
+        await dexieDb.systemSettings.delete(key);
+      }
+      return { success: true } as unknown as T;
+    }
     const id = typeof payload === 'string' ? payload : (payload.id || '');
     if (id) {
-      await (dexieDb as any)[domain].delete(id);
+      await (dexieDb as any)[canonicalDomain].delete(id);
     }
     return { success: true } as unknown as T;
   }
 
   if (action === 'bulkDelete') {
+    if (canonicalDomain === 'system_settings') {
+      const ids = Array.isArray(payload) ? payload : (payload.ids || []);
+      const keys = ids.map((id: any) => normalizeSettingKey(id)).filter(Boolean);
+      if (keys.length > 0) {
+        await dexieDb.systemSettings.bulkDelete(keys);
+      }
+      return { success: true, count: keys.length } as unknown as T;
+    }
     const ids = Array.isArray(payload) ? payload : (payload.ids || []);
     if (ids.length > 0) {
-      await (dexieDb as any)[domain].bulkDelete(ids);
+      await (dexieDb as any)[canonicalDomain].bulkDelete(ids);
     }
     return { success: true, count: ids.length } as unknown as T;
   }

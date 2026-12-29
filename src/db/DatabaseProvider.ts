@@ -20,6 +20,35 @@ export const DatabaseProvider = {
     }
   },
 
+  /**
+   * Permissioned read of a protected setting (e.g. smsGatewayConfig).
+   * Requires `institution:edit_settings`; never exposed through generic getAll.
+   */
+  async getProtectedSetting(key: string): Promise<{ key: string; value: string } | null> {
+    const row = await executeCommand<{ key: string; value: string } | null>(
+      'getProtectedSetting',
+      'system_settings',
+      { key }
+    );
+    if (!row || typeof row !== 'object' || typeof row.value !== 'string') return null;
+    return { key: String(row.key || key), value: row.value };
+  },
+
+  /**
+   * Non-secret status marker for queue processing by non-admin sessions.
+   */
+  async getSmsGatewayStatus(): Promise<{ exists: boolean; enabled: boolean }> {
+    try {
+      const status = await executeCommand<{ exists?: boolean; enabled?: boolean }>(
+        'getSmsGatewayStatus',
+        'system_settings'
+      );
+      return { exists: Boolean(status?.exists), enabled: Boolean(status?.enabled) };
+    } catch {
+      return { exists: false, enabled: false };
+    }
+  },
+
   async saveSettings(key: string, value: any): Promise<void> {
     const valStr = typeof value === 'string' ? value : JSON.stringify(value);
     await executeCommand('insertOrReplace', 'system_settings', { key, value: valStr });

@@ -151,6 +151,387 @@ function isAdminRole(user) {
   return Boolean(user && (user.role === 'super_admin' || user.role === 'admin'));
 }
 
+// Protected system settings (credentials/provider secrets) are excluded from generic
+// getAll responses for every role and require an explicit permissioned read/write.
+const PROTECTED_SETTING_KEYS = new Set(['smsgatewayconfig']);
+
+function normalizeSettingKey(key) {
+  return String(key || '').trim();
+}
+
+function isProtectedSettingKey(key) {
+  return PROTECTED_SETTING_KEYS.has(normalizeSettingKey(key).toLowerCase());
+}
+
+function parseUserAllowedModules(user) {
+  if (!user) return undefined;
+  if (Array.isArray(user.allowedModules)) return user.allowedModules;
+  if (typeof user.allowedModules === 'string') {
+    try {
+      const parsed = JSON.parse(user.allowedModules);
+      return Array.isArray(parsed) ? parsed : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
+}
+
+function userHasInstitutionSettingsPermission(user) {
+  if (!user) return false;
+  if (user.role === 'super_admin') return true;
+  if (user.role !== 'admin') return false;
+  const modules = parseUserAllowedModules(user);
+  if (Array.isArray(modules)) return modules.includes('institution');
+  return true;
+}
+
+function userCanSendLiveSms(user) {
+  if (!user) return false;
+  if (user.role === 'super_admin') return true;
+  if (user.role !== 'admin') return false;
+  const modules = parseUserAllowedModules(user);
+  if (Array.isArray(modules)) return modules.includes('communication');
+  return true;
+}
+
+function parseIpv4Octets(host) {
+  const parts = String(host || '').split('.');
+  if (parts.length !== 4) return null;
+  const nums = [];
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return null;
+    const n = Number(part);
+    if (n < 0 || n > 255) return null;
+    nums.push(n);
+  }
+  return nums;
+}
+
+function isLoopbackSmsHost(host) {
+  const h = String(host || '').toLowerCase();
+  if (h === 'localhost' || h === '::1' || h === '[::1]') return true;
+  const ipv4 = parseIpv4Octets(h);
+  return Boolean(ipv4 && ipv4[0] === 127);
+}
+
+function isPrivateOrLinkLocalSmsHost(host) {
+  const h = String(host || '').toLowerCase();
+  if (isLoopbackSmsHost(h)) return false;
+  if (h.startsWith('[') && h.endsWith(']')) {
+    const v6 = h.slice(1, -1);
+    if (v6 === '::1') return false;
+    if (v6 === '::' || v6.startsWith('::ffff:')) return true;
+    if (v6.startsWith('fc') || v6.startsWith('fd')) return true;
+    if (/^fe[89ab]/.test(v6)) return true;
+    if (v6.startsWith('ff')) return true;
+    return false;
+  }
+  const ipv4 = parseIpv4Octets(h);
+  if (ipv4) {
+    const [a, b] = ipv4;
+    if (a === 10 || a === 0) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    if (a >= 224) return true;
+    return false;
+  }
+  if (h === 'metadata.google.internal' || h === 'metadata' || h.startsWith('metadata.')) return true;
+  return false;
+}
+
+function isValidSmsEndpointUrl(value) {
+  const trimmed = String(value || '').trim();
+  if (!trimmed || trimmed.length > 2048) return false;
+  let url;
+  try {
+    url = new URL(trimmed);
+  } catch {
+    return false;
+  }
+  if (url.username || url.password) return false;
+  const host = url.hostname.toLowerCase();
+  if (!host) return false;
+  if (url.protocol === 'http:') return isLoopbackSmsHost(host);
+  if (url.protocol !== 'https:') return false;
+  return !isPrivateOrLinkLocalSmsHost(host);
+}
+
+function hasSmsControlChars(value) {
+  const s = String(value || '');
+  for (let i = 0; i < s.length; i++) {
+    const code = s.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+
+function buildSmsRedactionVariants(secret) {
+  const trimmed = String(secret || '').trim();
+  if (!trimmed) return [];
+  const variants = new Set();
+  const add = (v) => {
+    if (!v) return;
+    variants.add(v);
+    const lowerHex = v.replace(/%[0-9A-F]{2}/g, (m) => m.toLowerCase());
+    if (lowerHex !== v) variants.add(lowerHex);
+  };
+  add(trimmed);
+  try { add(encodeURIComponent(trimmed)); } catch {}
+  try {
+    const params = new URLSearchParams();
+    params.set('v', trimmed);
+    const encoded = params.toString();
+    if (encoded.startsWith('v=')) add(encoded.slice(2));
+  } catch {}
+  return Array.from(variants).sort((a, b) => b.length - a.length);
+}
+
+function sanitizeSmsProviderText(text, secret) {
+  let out = String(text || '');
+  for (const variant of buildSmsRedactionVariants(secret)) {
+    out = out.split(variant).join('[REDACTED]');
+  }
+  let cleaned = '';
+  for (let i = 0; i < out.length; i++) {
+    const code = out.charCodeAt(i);
+    if (code <= 0x08 || code === 0x0b || code === 0x0c || (code >= 0x0e && code <= 0x1f)) {
+      cleaned += ' ';
+    } else {
+      cleaned += out[i];
+    }
+  }
+  return cleaned.trim();
+}
+
+function hasRiskySmsRegexPattern(body) {
+  if (/\\[1-9]/.test(body)) return true;
+  if (/\([^()]*[+*?{}][^()]*\)\s*[+*{]/.test(body)) return true;
+  return false;
+}
+
+function matchesSmsResponsePattern(body, pattern) {
+  const trimmed = String(pattern || '').trim();
+  if (!trimmed) return false;
+  if (trimmed.startsWith('/') && trimmed.lastIndexOf('/') > 0) {
+    const lastSlash = trimmed.lastIndexOf('/');
+    const regexBody = trimmed.slice(1, lastSlash);
+    const flags = trimmed.slice(lastSlash + 1);
+    try {
+      if (!hasRiskySmsRegexPattern(regexBody)) {
+        return new RegExp(regexBody, flags).test(body);
+      }
+    } catch {}
+  }
+  return body.includes(trimmed);
+}
+
+function validateSmsGatewayConfigForMain(input) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    return { valid: false, errors: ['SMS gateway configuration must be an object.'], config: null };
+  }
+  const errors = [];
+  const cfg = {
+    enabled: input.enabled === true,
+    endpointUrl: typeof input.endpointUrl === 'string' ? input.endpointUrl.trim() : '',
+    method: input.method === 'POST' ? 'POST' : input.method === 'GET' ? 'GET' : null,
+    authMode: ['none', 'header', 'query'].includes(input.authMode) ? input.authMode : null,
+    apiKey: typeof input.apiKey === 'string' ? input.apiKey.trim() : '',
+    apiKeyHeader: typeof input.apiKeyHeader === 'string' && input.apiKeyHeader.trim() ? input.apiKeyHeader.trim() : 'Authorization',
+    apiKeyHeaderPrefix: typeof input.apiKeyHeaderPrefix === 'string' ? input.apiKeyHeaderPrefix.trim() : '',
+    apiKeyQueryParam: typeof input.apiKeyQueryParam === 'string' && input.apiKeyQueryParam.trim() ? input.apiKeyQueryParam.trim() : 'api_key',
+    senderId: typeof input.senderId === 'string' ? input.senderId.trim() : '',
+    recipientParam: typeof input.recipientParam === 'string' && input.recipientParam.trim() ? input.recipientParam.trim() : 'number',
+    messageParam: typeof input.messageParam === 'string' && input.messageParam.trim() ? input.messageParam.trim() : 'message',
+    senderParam: typeof input.senderParam === 'string' ? input.senderParam.trim() : '',
+    payloadTemplate: typeof input.payloadTemplate === 'string' ? input.payloadTemplate.trim() : '',
+    postFormat: input.postFormat === 'json' ? 'json' : 'form',
+    successMatcher: typeof input.successMatcher === 'string' ? input.successMatcher.trim() : '',
+    failureMatcher: typeof input.failureMatcher === 'string' ? input.failureMatcher.trim() : '',
+    timeoutMs: Number.isInteger(input.timeoutMs) ? input.timeoutMs : 15000,
+    maxAttempts: Number.isInteger(input.maxAttempts) ? input.maxAttempts : 3,
+    retryBaseDelayMs: Number.isInteger(input.retryBaseDelayMs) ? input.retryBaseDelayMs : 30000,
+  };
+  if (!cfg.enabled) errors.push('SMS gateway is disabled.');
+  if (!cfg.endpointUrl || !isValidSmsEndpointUrl(cfg.endpointUrl)) errors.push('Endpoint URL must be a valid HTTPS URL (HTTP only for loopback) without private/metadata hosts.');
+  if (!cfg.method) errors.push('HTTP method must be GET or POST.');
+  if (!cfg.authMode) errors.push('Authentication mode must be none, header, or query.');
+  if (cfg.authMode === 'none') cfg.apiKey = '';
+  if (cfg.authMode !== 'none' && cfg.apiKey.length < 8) errors.push('API key must be at least 8 characters.');
+  if (cfg.apiKey.length > 1024) errors.push('API key is too long.');
+  if (cfg.payloadTemplate) {
+    if (cfg.method !== 'POST') errors.push('Payload template requires POST.');
+    if (cfg.payloadTemplate.length > 4096 || !cfg.payloadTemplate.includes('{{recipient}}') || !cfg.payloadTemplate.includes('{{message}}')) {
+      errors.push('Invalid payload template.');
+    }
+  } else {
+    if (!/^[A-Za-z_][A-Za-z0-9_.-]*$/.test(cfg.recipientParam) || !/^[A-Za-z_][A-Za-z0-9_.-]*$/.test(cfg.messageParam)) {
+      errors.push('Invalid recipient/message parameter names.');
+    }
+    if (cfg.senderParam && !/^[A-Za-z_][A-Za-z0-9_.-]*$/.test(cfg.senderParam)) errors.push('Invalid sender parameter name.');
+  }
+  if (cfg.authMode === 'header' && !/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(cfg.apiKeyHeader)) errors.push('Invalid API key header.');
+  if (cfg.authMode === 'query' && !/^[A-Za-z_][A-Za-z0-9_.-]*$/.test(cfg.apiKeyQueryParam)) errors.push('Invalid API key query parameter.');
+  if (!Number.isInteger(cfg.timeoutMs) || cfg.timeoutMs < 1000 || cfg.timeoutMs > 60000) errors.push('Invalid timeout.');
+  if (!Number.isInteger(cfg.maxAttempts) || cfg.maxAttempts < 1 || cfg.maxAttempts > 10) errors.push('Invalid max attempts.');
+  if (!Number.isInteger(cfg.retryBaseDelayMs) || cfg.retryBaseDelayMs < 1000 || cfg.retryBaseDelayMs > 3600000) errors.push('Invalid retry delay.');
+  for (const [label, pattern] of [['success matcher', cfg.successMatcher], ['failure matcher', cfg.failureMatcher]]) {
+    if (pattern.length > 200) errors.push(`Invalid ${label}.`);
+    if (pattern.startsWith('/') && pattern.lastIndexOf('/') > 0) {
+      try {
+        const lastSlash = pattern.lastIndexOf('/');
+        const body = pattern.slice(1, lastSlash);
+        new RegExp(body, pattern.slice(lastSlash + 1));
+        if (hasRiskySmsRegexPattern(body)) errors.push(`Unsafe ${label} regular expression.`);
+      } catch {
+        errors.push(`Invalid ${label}.`);
+      }
+    }
+  }
+  return { valid: errors.length === 0, errors, config: cfg };
+}
+
+function buildMainProcessSmsRequest(config, message) {
+  const method = config.method === 'POST' ? 'POST' : 'GET';
+  const headers = { Accept: 'application/json, text/plain, */*' };
+  const recipient = String(message.contactNumber || '');
+  const text = String(message.messageText || '');
+  const sender = config.senderId || '';
+  const apiKey = config.apiKey || '';
+  if (config.authMode === 'header' && apiKey) {
+    const prefix = String(config.apiKeyHeaderPrefix || '').trim();
+    headers[config.apiKeyHeader || 'Authorization'] = prefix ? `${prefix} ${apiKey}` : apiKey;
+  }
+  const url = new URL(config.endpointUrl);
+  if (config.authMode === 'query' && apiKey) {
+    url.searchParams.set(config.apiKeyQueryParam || 'api_key', apiKey);
+  }
+  if (method === 'GET') {
+    url.searchParams.set(config.recipientParam || 'number', recipient);
+    url.searchParams.set(config.messageParam || 'message', text);
+    if (config.senderParam && sender) url.searchParams.set(config.senderParam, sender);
+    return { url: url.toString(), init: { method, headers, redirect: 'error' } };
+  }
+  let body;
+  if (config.payloadTemplate) {
+    if (config.postFormat === 'json') {
+      const esc = (v) => JSON.stringify(String(v)).slice(1, -1);
+      body = config.payloadTemplate
+        .replace(/\{\{recipient\}\}/g, esc(recipient))
+        .replace(/\{\{message\}\}/g, esc(text))
+        .replace(/\{\{sender\}\}/g, esc(sender))
+        .replace(/\{\{apiKey\}\}/g, esc(apiKey));
+      headers['Content-Type'] = 'application/json';
+    } else {
+      body = config.payloadTemplate
+        .replace(/\{\{recipient\}\}/g, encodeURIComponent(recipient))
+        .replace(/\{\{message\}\}/g, encodeURIComponent(text))
+        .replace(/\{\{sender\}\}/g, encodeURIComponent(sender))
+        .replace(/\{\{apiKey\}\}/g, encodeURIComponent(apiKey));
+      headers['Content-Type'] = 'application/x-www-form-urlencoded';
+    }
+  } else if (config.postFormat === 'json') {
+    const payload = {
+      [config.recipientParam || 'number']: recipient,
+      [config.messageParam || 'message']: text,
+    };
+    if (config.senderParam && sender) payload[config.senderParam] = sender;
+    body = JSON.stringify(payload);
+    headers['Content-Type'] = 'application/json';
+  } else {
+    const params = new URLSearchParams();
+    params.set(config.recipientParam || 'number', recipient);
+    params.set(config.messageParam || 'message', text);
+    if (config.senderParam && sender) params.set(config.senderParam, sender);
+    body = params.toString();
+    headers['Content-Type'] = 'application/x-www-form-urlencoded';
+  }
+  return { url: url.toString(), init: { method, headers, body, redirect: 'error' } };
+}
+
+async function readMainProcessResponseTextCapped(response, maxBytes = 16 * 1024) {
+  const bodyStream = response && response.body;
+  if (bodyStream && typeof bodyStream.getReader === 'function') {
+    const reader = bodyStream.getReader();
+    const chunks = [];
+    let total = 0;
+    try {
+      while (total < maxBytes) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength > 0) {
+          const remaining = maxBytes - total;
+          const slice = value.byteLength > remaining ? value.subarray(0, remaining) : value;
+          chunks.push(slice);
+          total += slice.byteLength;
+          if (value.byteLength > remaining) break;
+        }
+      }
+    } finally {
+      try { await reader.cancel(); } catch {}
+    }
+    const merged = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      merged.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return new TextDecoder().decode(merged);
+  }
+  const text = await response.text();
+  return String(text || '').slice(0, maxBytes);
+}
+
+async function performMainProcessSmsSend(config, message) {
+  const { url, init } = buildMainProcessSmsRequest(config, message);
+  const timeoutMs = config.timeoutMs || 15000;
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    if (typeof fetch !== 'function') {
+      return { status: 'failed', retryable: false, error: 'Main-process fetch is unavailable.' };
+    }
+    const response = await fetch(url, { ...init, signal: controller.signal });
+    let rawBody = '';
+    try {
+      rawBody = await readMainProcessResponseTextCapped(response);
+    } catch {
+      rawBody = '';
+    }
+    const safeBody = sanitizeSmsProviderText(rawBody, config.apiKey);
+    const summary = safeBody ? safeBody.slice(0, 500) : `HTTP ${response.status}`;
+    if (!response.ok) {
+      const detail = safeBody ? `: ${safeBody.slice(0, 300)}` : '';
+      return {
+        status: 'failed',
+        retryable: false,
+        providerResponse: `HTTP ${response.status}${detail}`.slice(0, 500),
+        error: `SMS gateway rejected request (HTTP ${response.status}${detail})`,
+      };
+    }
+    if (config.failureMatcher && matchesSmsResponsePattern(rawBody, config.failureMatcher)) {
+      return { status: 'failed', retryable: false, providerResponse: summary, error: 'SMS gateway reported a failure in its response.' };
+    }
+    if (config.successMatcher && !matchesSmsResponsePattern(rawBody, config.successMatcher)) {
+      return { status: 'failed', retryable: false, providerResponse: summary, error: 'SMS gateway response did not match the configured success matcher.' };
+    }
+    return { status: 'provider-accepted', providerResponse: summary };
+  } catch (err) {
+    const isAbort = Boolean(err && err.name === 'AbortError');
+    const rawMessage = err && err.message ? err.message : String(err);
+    const safe = sanitizeSmsProviderText(rawMessage, config.apiKey) || 'Unknown network error';
+    return {
+      status: 'failed',
+      retryable: true,
+      error: isAbort ? `SMS gateway request timed out after ${timeoutMs} ms.` : `Network error: ${safe}`,
+    };
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
 // Password Hashing (PBKDF2-SHA-512) & Timing-Safe Verification
 const MIN_PASSWORD_LENGTH = 10;
 const BANNED_PASSWORDS = new Set([
@@ -2801,6 +3182,11 @@ function initDatabase(mainWindow) {
       validateSender(event);
       if (!db) return { success: false, error: 'Database not initialized' };
 
+      const normalizedDomain = String(domain || '').trim() === 'systemSettings'
+        ? 'system_settings'
+        : String(domain || '').trim();
+      domain = normalizedDomain;
+
       const isSystemSettings = domain === 'system_settings';
       const isSettingsRead = isSystemSettings && (action === 'getAll' || action === 'getSettings');
       const isSettingsWrite = isSystemSettings && (action === 'insertOrReplace' || action === 'saveSettings');
@@ -2831,6 +3217,42 @@ function initDatabase(mainWindow) {
       
       db.prepare('INSERT INTO audit_logs (id, timestamp, actor, command, resource, outcome, revision) VALUES (?, ?, ?, ?, ?, ?, ?)')
         .run(crypto.randomUUID(), Date.now(), userId, action, domain, 'PENDING', 1);
+
+      if (action === 'getProtectedSetting') {
+        if (!isSystemSettings) throw new Error('Invalid domain');
+        const requestedKey = normalizeSettingKey(payload && payload.key);
+        if (!isProtectedSettingKey(requestedKey)) {
+          throw new Error('Unsupported protected setting key.');
+        }
+        if (!user || !userHasInstitutionSettingsPermission(user)) {
+          throw new Error('Forbidden: Permission denied (institution:edit_settings required).');
+        }
+        const row = db
+          .prepare("SELECT key, value FROM system_settings WHERE lower(trim(key)) = 'smsgatewayconfig'")
+          .get();
+        db.prepare('UPDATE audit_logs SET outcome = ? WHERE command = ? AND resource = ? AND actor = ? AND outcome = ?')
+          .run('SUCCESS', action, domain, userId, 'PENDING');
+        return { success: true, data: row ? { key: row.key, value: row.value } : null };
+      }
+
+      if (action === 'getSmsGatewayStatus') {
+        if (!isSystemSettings) throw new Error('Invalid domain');
+        if (!user) return { success: false, error: 'Unauthorized: Valid session required.' };
+        const row = db
+          .prepare("SELECT value FROM system_settings WHERE lower(trim(key)) = 'smsgatewayconfig'")
+          .get();
+        if (!row) {
+          return { success: true, data: { exists: false, enabled: false } };
+        }
+        let enabled = false;
+        try {
+          const parsed = JSON.parse(row.value);
+          enabled = Boolean(parsed && typeof parsed === 'object' && parsed.enabled === true);
+        } catch {
+          enabled = false;
+        }
+        return { success: true, data: { exists: true, enabled } };
+      }
 
       if (action === 'queryStudents') {
         const { filters, limit, offset } = payload;
@@ -2964,12 +3386,15 @@ function initDatabase(mainWindow) {
         const rows = stmt.all();
         let data = rows;
         if (domain === 'system_settings') {
+          // Protected credential-bearing settings are NEVER exposed through generic getAll
+          // to any role; use the dedicated permissioned getProtectedSetting action.
+          const nonProtectedRows = rows.filter((r) => !isProtectedSettingKey(r.key));
           if (!user) {
             // P0-15: Unauthenticated reads return ONLY explicitly allowlisted public branding fields
-            data = rows
-              .filter((r) => PUBLIC_BRANDING_SETTING_KEYS.has(r.key))
+            data = nonProtectedRows
+              .filter((r) => PUBLIC_BRANDING_SETTING_KEYS.has(normalizeSettingKey(r.key)))
               .map((r) => {
-                if (r.key === 'institution') {
+                if (normalizeSettingKey(r.key) === 'institution') {
                   const pub = filterPublicInstitutionBranding(r.value);
                   return { key: r.key, value: JSON.stringify(pub || {}) };
                 }
@@ -2977,15 +3402,17 @@ function initDatabase(mainWindow) {
               });
           } else if (!isPrivileged) {
             // C-05: Non-admin authenticated roles (teacher/accountant/staff/student) may read ONLY allowlisted keys
-            data = rows
-              .filter((r) => NON_ADMIN_READABLE_SETTING_KEYS.has(r.key))
+            data = nonProtectedRows
+              .filter((r) => NON_ADMIN_READABLE_SETTING_KEYS.has(normalizeSettingKey(r.key)))
               .map((r) => {
-                if (r.key === 'institution') {
+                if (normalizeSettingKey(r.key) === 'institution') {
                   const pub = filterPublicInstitutionBranding(r.value);
                   return { key: r.key, value: JSON.stringify(pub || {}) };
                 }
                 return r;
               });
+          } else {
+            data = nonProtectedRows;
           }
         } else if (domain === 'staff') {
           const parsed = rows.map(parseSqliteRowToEntity).filter(Boolean);
@@ -3058,8 +3485,17 @@ function initDatabase(mainWindow) {
           assertCanMutateExamResults([payload], false);
         }
         if (domain === 'system_settings') {
+          const settingKey = normalizeSettingKey(payload && payload.key);
+          if (!settingKey) {
+            throw new Error('Setting key is required.');
+          }
+          if (isProtectedSettingKey(settingKey)) {
+            if (!user || !userHasInstitutionSettingsPermission(user)) {
+              throw new Error('Forbidden: Only authorized administrators can modify protected system settings.');
+            }
+          }
           if (!user) {
-            if (!isInitialOnboarding || !payload?.key || !ONBOARDING_WRITABLE_SETTING_KEYS.has(payload.key)) {
+            if (!isInitialOnboarding || !ONBOARDING_WRITABLE_SETTING_KEYS.has(settingKey)) {
               throw new Error('Forbidden: Setting key is not writable before administrator authentication.');
             }
           } else if (!isPrivileged) {
@@ -3068,8 +3504,9 @@ function initDatabase(mainWindow) {
         }
 
         if (domain === 'system_settings') {
+          const settingKey = normalizeSettingKey(payload.key);
           const valStr = typeof payload.value === 'string' ? payload.value : JSON.stringify(payload.value);
-          db.prepare('INSERT OR REPLACE INTO system_settings (key, value) VALUES (?, ?)').run(payload.key, valStr);
+          db.prepare('INSERT OR REPLACE INTO system_settings (key, value) VALUES (?, ?)').run(settingKey, valStr);
           try { db.pragma('wal_checkpoint(PASSIVE)'); } catch {}
         } else {
           upsertSqliteTableRecords(db, domain, [payload], 'merge_overwrite', new Map());
@@ -3078,8 +3515,11 @@ function initDatabase(mainWindow) {
           }
         }
         
-        // Outbox logging
+        // Outbox logging (never mirror protected credential-bearing settings off-device)
+        const skipOutboxForProtectedSetting =
+          domain === 'system_settings' && isProtectedSettingKey(normalizeSettingKey(payload && payload.key));
         try {
+          if (skipOutboxForProtectedSetting) throw new Error('skip-protected-setting-outbox');
           const opId = crypto.randomUUID();
           let instId = payload.institutionId;
           if (!instId) {
@@ -3129,17 +3569,28 @@ function initDatabase(mainWindow) {
             try { db.pragma('wal_checkpoint(PASSIVE)'); } catch {}
           }
         } else if (domain === 'system_settings') {
+          const normalizedItems = items
+            .map((entry) => ({
+              ...entry,
+              key: normalizeSettingKey(entry && entry.key),
+            }))
+            .filter((entry) => entry.key);
+          if (
+            normalizedItems.some((entry) => isProtectedSettingKey(entry.key)) &&
+            (!user || !userHasInstitutionSettingsPermission(user))
+          ) {
+            throw new Error('Forbidden: Only authorized administrators can modify protected system settings.');
+          }
           const stmt = db.prepare(
             'INSERT INTO system_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'
           );
           const insertMany = db.transaction((entries) => {
             for (const entry of entries) {
-              if (!entry || !entry.key) continue;
               const valStr = typeof entry.value === 'string' ? entry.value : JSON.stringify(entry.value);
               stmt.run(entry.key, valStr);
             }
           });
-          insertMany(items);
+          insertMany(normalizedItems);
           try { db.pragma('wal_checkpoint(PASSIVE)'); } catch {}
         }
 
@@ -3156,12 +3607,16 @@ function initDatabase(mainWindow) {
           throw new Error(`Forbidden: Only admins can delete records from ${domain}`);
         }
 
-        const targetId = typeof payload === 'string' ? payload : (payload.id || '');
+        const targetIdRaw = typeof payload === 'string' ? payload : (payload.id || '');
+        const targetId = domain === 'system_settings' ? normalizeSettingKey(targetIdRaw) : targetIdRaw;
         if (targetId) {
           if (domain === 'examResults') {
             assertCanMutateExamResults([targetId], true);
           }
           if (domain === 'system_settings') {
+            if (isProtectedSettingKey(targetId) && (!user || !userHasInstitutionSettingsPermission(user))) {
+              throw new Error('Forbidden: Only authorized administrators can delete protected system settings.');
+            }
             db.prepare('DELETE FROM system_settings WHERE key = ?').run(targetId);
           } else {
             db.prepare(`DELETE FROM ${domain} WHERE id = ?`).run(targetId);
@@ -3184,15 +3639,25 @@ function initDatabase(mainWindow) {
         }
 
         const ids = Array.isArray(payload) ? payload : (payload.ids || []);
-        if (ids.length > 0) {
+        const targetIds =
+          domain === 'system_settings'
+            ? ids.map((id) => normalizeSettingKey(id)).filter(Boolean)
+            : ids;
+        if (targetIds.length > 0) {
           if (domain === 'examResults') {
-            assertCanMutateExamResults(ids, true);
+            assertCanMutateExamResults(targetIds, true);
           }
-          const placeholders = ids.map(() => '?').join(',');
+          const placeholders = targetIds.map(() => '?').join(',');
           if (domain === 'system_settings') {
-            db.prepare(`DELETE FROM system_settings WHERE key IN (${placeholders})`).run(...ids);
+            if (
+              targetIds.some((id) => isProtectedSettingKey(id)) &&
+              (!user || !userHasInstitutionSettingsPermission(user))
+            ) {
+              throw new Error('Forbidden: Only authorized administrators can delete protected system settings.');
+            }
+            db.prepare(`DELETE FROM system_settings WHERE key IN (${placeholders})`).run(...targetIds);
           } else {
-            db.prepare(`DELETE FROM ${domain} WHERE id IN (${placeholders})`).run(...ids);
+            db.prepare(`DELETE FROM ${domain} WHERE id IN (${placeholders})`).run(...targetIds);
           }
           if (domain === 'examResults') {
             try { db.pragma('wal_checkpoint(PASSIVE)'); } catch {}
@@ -3236,6 +3701,48 @@ function initDatabase(mainWindow) {
       throw new Error(`Unsupported action ${action}`);
     } catch (e) {
       return { success: false, error: e.message };
+    }
+  });
+
+  // Main-process HTTP SMS relay (avoids renderer CORS restrictions on Electron desktop).
+  // Loads the protected config from SQLite itself so renderer IPC never handles/returns secrets.
+  ipcMain.handle('sms:send', async (event, token, message) => {
+    try {
+      validateSender(event);
+      if (!db) return { success: false, error: 'Database not initialized' };
+      const user = validateSession(token);
+      if (!user) return { success: false, error: 'Unauthorized: Valid session required.' };
+      if (!userHasInstitutionSettingsPermission(user) || !userCanSendLiveSms(user)) {
+        return { success: false, error: 'Forbidden: Administrator permission required to send live SMS.' };
+      }
+      const row = db
+        .prepare("SELECT value FROM system_settings WHERE lower(trim(key)) = 'smsgatewayconfig'")
+        .get();
+      if (!row || !row.value) {
+        return { success: false, error: 'SMS gateway is not configured.' };
+      }
+      let parsedConfig;
+      try {
+        parsedConfig = JSON.parse(row.value);
+      } catch {
+        return { success: false, error: 'SMS gateway configuration is invalid.' };
+      }
+      const validated = validateSmsGatewayConfigForMain(parsedConfig);
+      if (!validated.valid) {
+        return { success: false, error: `SMS gateway configuration is invalid: ${validated.errors.join(' ')}` };
+      }
+      const contactNumber = message && typeof message.contactNumber === 'string' ? message.contactNumber.trim() : '';
+      const messageText = message && typeof message.messageText === 'string' ? message.messageText : '';
+      if (!contactNumber || contactNumber.length > 32 || hasSmsControlChars(contactNumber)) {
+        return { success: false, error: 'Invalid SMS recipient number.' };
+      }
+      if (!messageText.trim() || messageText.length > 2000) {
+        return { success: false, error: 'Invalid SMS message content.' };
+      }
+      const result = await performMainProcessSmsSend(validated.config, { contactNumber, messageText });
+      return { success: true, result };
+    } catch (e) {
+      return { success: false, error: e && e.message ? e.message : 'SMS relay failed.' };
     }
   });
 

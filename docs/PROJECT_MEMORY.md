@@ -116,7 +116,7 @@ All registered entries in `src/data/capabilityRegistry.ts` are **live** (`0` `pl
 
 ### K. Partial / Contained Subsystems (Honest Disclosure)
 - **Optional PostgreSQL Multi-Device Sync (`src/server/routes/api.ts`, `src/services/SyncService.ts`):** **Partially Completed** (disabled by default via `BIDDALOK_ENABLE_PG_SYNC=false` and `ENABLE_CLOUD_SYNC=false`; pull sync & multi-domain conflict UI pending).
-- **SMS / Messaging Provider (`src/services/messagingAdapter.ts`):** **Partially Completed** (`TestMessagingAdapter` active; pluggable live SMS gateway configuration pending).
+- **SMS / Messaging Provider (`src/services/messagingAdapter.ts`):** **Live adapter interface implemented & Vitest-verified** (`HttpSmsGatewayAdapter`, opt-in `smsGatewayConfig` in durable system settings, offline queue retry/backoff + status tracking, default simulated `TestMessagingAdapter`, admin-only settings panel with RBAC). Hardened: generic `getAll` excludes protected `smsGatewayConfig` on both `system_settings`/`systemSettings` spellings; dedicated `getProtectedSetting`/`save` require `institution:edit_settings` (allowedModules-aware); `getSmsGatewayStatus` non-secret marker prevents teacher simulation when live configured; Electron main-process `sms:send` relay avoids renderer CORS; atomic claim + stale submitted reclaim; URL-encoded/short secret redaction; `redirect:'error'`, private/metadata IP rejection, capped response bodies. Live credential smoke test against a real provider remains operator-side **Pending**.
 - **Legacy `electron/ipcMedia.cjs`:** **Contained** (unreachable dead code removed per `P2-13`).
 
 ---

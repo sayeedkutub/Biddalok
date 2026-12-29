@@ -25,6 +25,7 @@ const ALLOWED_INVOKE_CHANNELS = new Set([
   'db:migrate-phase5-execute',
   'db:store-document',
   'db:read-document',
+  'sms:send',
   'auth:login',
   'auth:logout',
   'auth:setup',
@@ -86,6 +87,9 @@ contextBridge.exposeInMainWorld('desktopApi', {
     saveFile: (data) => safeInvoke('media:save-file', data),
     readFile: (filePath) => safeInvoke('media:read-file', filePath),
     deleteFile: (filePath) => safeInvoke('media:delete-file', filePath),
+  },
+  sms: {
+    send: (token, message) => safeInvoke('sms:send', token, message),
   },
   app: {
     getVersion: () => safeInvoke('app:get-version'),

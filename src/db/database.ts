@@ -26,6 +26,7 @@ import {
   FollowupTeam,
   FollowupAssignment,
   FollowupVisit,
+  MessageQueueRecord,
   StudentEnrollmentRecord,
   CcaItemMaster,
   CcaClub,
@@ -106,7 +107,7 @@ export class BiddalokDB extends Dexie {
   payrollSlips!: Table<any, string>;
   payrollDisbursements!: Table<any, string>;
   syncQueue!: Table<any, string>;
-  messageQueue!: Table<any, string>;
+  messageQueue!: Table<MessageQueueRecord, string>;
   studentAttendance!: Table<any, string>;
   guardians!: Table<any, string>;
   student_guardians!: Table<any, string>;

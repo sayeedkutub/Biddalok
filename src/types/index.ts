@@ -2288,8 +2288,46 @@ export interface MessageQueueRecord {
   templateId?: string;
   status: 'queued' | 'submitted' | 'provider-accepted' | 'delivered' | 'failed';
   providerResponse?: string;
+  attempts?: number;
+  lastAttemptAt?: string;
+  lastError?: string;
+  nextRetryAt?: string;
   createdAt: string;
   updatedAt?: string;
+}
+
+// Institutional SMS Gateway (Pluggable HTTP Provider) configuration.
+// Stored in durable system settings under `smsGatewayConfig`; disabled by default.
+export type SmsGatewayMethod = 'GET' | 'POST';
+export type SmsGatewayAuthMode = 'none' | 'header' | 'query';
+export type SmsGatewayPostFormat = 'form' | 'json';
+
+export interface SmsGatewayConfig {
+  enabled: boolean;
+  providerName: string;
+  endpointUrl: string;
+  method: SmsGatewayMethod;
+  authMode: SmsGatewayAuthMode;
+  /** API key / token. Never logged raw; masked in UI. */
+  apiKey: string;
+  apiKeyHeader: string;
+  apiKeyHeaderPrefix: string;
+  apiKeyQueryParam: string;
+  senderId: string;
+  recipientParam: string;
+  messageParam: string;
+  senderParam: string;
+  /** Optional POST payload template using {{recipient}}, {{message}}, {{sender}}, {{apiKey}}. */
+  payloadTemplate: string;
+  postFormat: SmsGatewayPostFormat;
+  /** Optional substring or /regex/flags matcher applied to the provider response body. */
+  successMatcher: string;
+  failureMatcher: string;
+  timeoutMs: number;
+  maxAttempts: number;
+  retryBaseDelayMs: number;
+  updatedAt?: string;
+  updatedBy?: string;
 }
 export interface StudentAttendance { id: string; studentId: string; classId: string; sectionId: string; date: string; status: 'present' | 'absent' | 'late' | 'leave'; leaveType?: string; note?: string; recordedBy?: string; createdAt: string; updatedAt: string; }
 

@@ -7,6 +7,7 @@ import { translations, TranslationKey } from '../locales';
 import { compressImageBase64 } from '../utils/imageUtils';
 import { toast } from '../utils/toast';
 import { SystemFontSettingsPanel } from '../components/common/SystemFontSettingsPanel';
+import { SmsGatewaySettingsPanel } from '../components/system/SmsGatewaySettingsPanel';
 import { uploadDocumentSecurely } from '../utils/apiClient';
 import { LanSettingsModal } from '../components/system/LanSettingsModal';
 import { ModulePageHeader } from '../components/common/ModulePageHeader';
@@ -843,6 +844,11 @@ const InstitutionSettings = () => {
         <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-6 md:p-8">
           <SystemFontSettingsPanel />
         </div>
+      </div>
+
+      {/* Institutional SMS Gateway Configuration (opt-in; default simulated/offline) */}
+      <div className="bg-white rounded-xl shadow-sm border border-slate-200 p-5 md:p-6">
+        <SmsGatewaySettingsPanel />
       </div>
     </div>
   );

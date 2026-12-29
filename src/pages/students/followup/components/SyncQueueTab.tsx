@@ -95,6 +95,24 @@ export const SyncQueueTab: React.FC = () => {
                   {item.providerResponse && (
                     <p className="text-xs text-indigo-600 font-mono mt-1">{item.providerResponse}</p>
                   )}
+                  {item.lastError && (
+                    <p className="text-xs text-rose-600 mt-1">{item.lastError}</p>
+                  )}
+                  {(item.attempts !== undefined || item.nextRetryAt) && (
+                    <p className="text-[11px] text-slate-500 mt-1">
+                      {typeof item.attempts === 'number' && (
+                        <span>
+                          {isBn ? 'প্রচেষ্টা' : 'Attempts'}: {item.attempts}
+                        </span>
+                      )}
+                      {item.nextRetryAt && (
+                        <span className="ml-2">
+                          {isBn ? 'পরবর্তী পুনঃপ্রচেষ্টা' : 'Next retry'}:{' '}
+                          {new Date(item.nextRetryAt).toLocaleString()}
+                        </span>
+                      )}
+                    </p>
+                  )}
                 </div>
                 <div className="flex items-center gap-2">
                   <span className={`px-2.5 py-1 rounded-full text-xs font-bold ${
