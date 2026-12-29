@@ -7,6 +7,10 @@ node_modules/
 dist/
 release/
 coverage/
+test-results/
+playwright-report/
+blob-report/
+.playwright/
 Ready to Repo/
 Biddalok - GitHub Ready/
 *.tsbuildinfo
